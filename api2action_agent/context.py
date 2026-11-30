@@ -15,6 +15,7 @@ class TaskState:
     last_obs_id: int = 0
     last_state: dict[str, Any] = field(default_factory=dict)
     last_stalled: bool | None = None
+    last_grasped: bool | None = None
 
     def start_instruction(self, instruction: str, max_steps: int, max_blind_actions: int) -> None:
         self.instruction = instruction
@@ -38,6 +39,10 @@ class TaskState:
                 self.last_state = dict(after)
             elif isinstance(data.get("before"), dict) and not self.last_state:
                 self.last_state = dict(data["before"])
+            if isinstance(data.get("grasped"), bool):
+                self.last_grasped = data["grasped"]
+            elif "stalled" in data:
+                self.last_grasped = None
             if "stalled" in data:
                 self.last_stalled = bool(data["stalled"])
 
@@ -47,6 +52,8 @@ class TaskState:
             f"blind_actions={self.blind_actions}/{self.max_blind_actions}",
             f"last_obs=obs_{self.last_obs_id}" if self.last_obs_id else "last_obs=none",
         ]
+        if self.last_grasped is not None:
+            parts.append(f"last_grasped={str(self.last_grasped).lower()}")
         if self.last_stalled is not None:
             parts.append(f"last_grip_stalled={str(self.last_stalled).lower()}")
         if self.last_state:
@@ -74,6 +81,8 @@ def _summarize_tool_status(name: str, status: dict[str, Any]) -> dict[str, Any]:
         summary["delta_xyz_mm"] = data["delta_xyz_mm_rpy_deg"][:3]
     if "opening_mm" in data:
         summary["opening_mm"] = data["opening_mm"]
+    if "grasped" in data:
+        summary["grasped"] = data["grasped"]
     if "stalled" in data:
         summary["stalled"] = data["stalled"]
     after = data.get("after")
