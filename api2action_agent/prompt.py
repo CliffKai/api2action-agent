@@ -7,15 +7,17 @@ from .base import EnvSpec, PlaybookSpec
 
 CORE_HARNESS_POLICY = (
     "You control a physical or simulated robot through structured tools.\n"
-    "1. Observation first: Base every decision on fresh camera views and sensor state. "
-    "Never claim task completion without visually verifying the final scene.\n"
-    "2. Batching and checkpoints: Only batch multiple actions when intermediate poses are "
-    "predictable and collision-free. After any checkpoint, blind-action pause, or error, "
-    "reassess the updated observation before acting. A tool result with skipped=true did NOT execute.\n"
+    "1. Think before acting: Inspect the latest camera views and sensor state, briefly reason in natural "
+    "language about the spatial layout and your next step, and invoke tools only when ready. You may think "
+    "first before moving.\n"
+    "2. Batching and checkpoints: Only batch multiple actions when intermediate poses are predictable and "
+    "collision-free. After any checkpoint, blind-action pause, or error, reassess the updated observation "
+    "before acting. A tool result with skipped=true did NOT execute.\n"
     "3. Error recovery: When a tool returns ok=false, inspect error, command_sent, and hint. "
     "Do not repeat identical failing parameters; adjust step size, pose, or inspect views first.\n"
-    "4. Stop on ambiguity: If the target is occluded, missing, unreachable, or repeated attempts "
-    "fail to make progress, stop safely and report the exact blocker to the user."
+    "4. Explicit finish: Call finish(status='success', summary=...) ONLY after visually verifying the final "
+    "scene satisfies the user's goal. If the target is occluded, missing, unreachable, or repeated attempts "
+    "fail to make progress, stop safely and call finish(status='blocked', summary=...) with the exact blocker."
 )
 
 
@@ -49,8 +51,9 @@ def build_system_prompt(spec: EnvSpec) -> str:
     if spec.playbooks:
         lines = [f"- {pb.name}: {pb.summary}" for pb in spec.playbooks]
         sections.append(
-            "## Available Playbooks\n"
-            "Call read_playbook(name) when a task matches one of these SOPs to load detailed steps:\n"
+            "## Available Playbooks (Optional, On-Demand Only)\n"
+            "Act directly from the views and environment rules when the task is clear. "
+            "Only call read_playbook(name) if you hit a recovery blocker or need an edge-case SOP:\n"
             + "\n".join(lines)
         )
     return "\n\n".join(sections)

@@ -11,6 +11,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from api2action_agent.context import sanitize_state, sanitize_tool_status
 from api2action_agent.model import Reply
 
 
@@ -45,14 +46,31 @@ def _user_message(provider, text, parts):
     return {"role": "user", "content": [{"type": "text", "text": text}, *parts]}
 
 
-def payload(provider, model, spec, history, images, system_prompt=None, tools=None):
+def _append_state_header(provider, messages, state_header):
+    """Attach dynamic [TaskState] to the latest message so system_prompt stays static for caching."""
+    if not state_header:
+        return
+    if not messages:
+        messages.append(_user_message(provider, state_header, []))
+        return
+    last = messages[-1]
+    if provider == "gemini" and last.get("role") == "user" and isinstance(last.get("parts"), list):
+        last["parts"] = [*last["parts"], {"text": state_header}]
+    elif provider in ("openai", "claude") and last.get("role") == "user" and isinstance(last.get("content"), list):
+        last["content"] = [*last["content"], {"type": "text", "text": state_header}]
+    else:
+        messages.append(_user_message(provider, state_header, []))
+
+
+def payload(provider, model, spec, history, images, system_prompt=None, tools=None, *, state_header=None):
     system = spec.system_prompt if system_prompt is None else system_prompt
     active_tools = spec.tools if tools is None else tools
     messages = []
     for turn in history:
         kind = turn["kind"]
         if kind == "user":
-            txt = turn["text"] + "\nState: " + dump(turn["state"])
+            clean_state = sanitize_state(turn.get("state"))
+            txt = turn["text"] + "\nState: " + dump(clean_state)
             parts = blocks(provider, turn["obs"], images)
             messages.append(_user_message(provider, txt, parts))
         elif kind == "harness":
@@ -65,7 +83,7 @@ def payload(provider, model, spec, history, images, system_prompt=None, tools=No
                 continue
             bundle, pictures = [], []
             for r in results:
-                status = r["status"]
+                status = sanitize_tool_status(r["name"], r["status"])
                 parts = blocks(provider, r["obs"], images)
                 if provider == "openai":
                     messages.append({"role": "tool", "tool_call_id": r["id"], "content": dump(status)})
@@ -82,6 +100,7 @@ def payload(provider, model, spec, history, images, system_prompt=None, tools=No
                 messages.append({"role": "user", "parts": bundle + pictures})
             elif provider == "claude" or pictures:
                 messages.append({"role": "user", "content": bundle if provider == "claude" else pictures})
+    _append_state_header(provider, messages, state_header)
     defs = [{"name": t.name, "description": t.description} for t in active_tools]
     if provider == "openai":
         body = dict(model=model, messages=[{"role": "system", "content": system}, *messages])
@@ -187,9 +206,9 @@ class Model:
     def on_request(self, data):
         """Hook for inspecting the provider body before transport."""
 
-    def respond(self, spec, history, images, *, system_prompt=None, tools=None):
+    def respond(self, spec, history, images, *, system_prompt=None, tools=None, state_header=None):
         data = payload(self.provider, self.model, spec, history, images,
-                       system_prompt=system_prompt, tools=tools)
+                       system_prompt=system_prompt, tools=tools, state_header=state_header)
         self.on_request(data)
         req = Request(self.url, data=dump(data).encode(), headers=self.headers, method="POST")
         for attempt in range(4):

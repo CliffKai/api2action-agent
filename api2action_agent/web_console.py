@@ -190,7 +190,7 @@ def perform(path, body):
             if not session:
                 directory = RECORDS_DIR / uuid4().hex
                 directory.mkdir(mode=0o700, parents=True)
-                session = OperatorSession(remote, model, directory, (directory / "trajectory.jsonl").open("x", encoding="utf-8"), max_steps)
+                session = OperatorSession(remote, model, directory, (directory / "trajectory.jsonl").open("x", encoding="utf-8"), max_steps, max_thinking_turns=2)
             session.max_steps = max_steps
             session.model = model
             return {"completed": session.run(instruction)}
