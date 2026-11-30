@@ -4,12 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api2action-agent"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.9"
-description = "Multimodal tool-calling agent for pluggable environments"
+description = "Multimodal tool-calling embodied agent with built-in MuJoCo simulation and AgileX PiPER hardware environments"
+
+[project.optional-dependencies]
+sim = ["numpy", "pillow", "mujoco"]
+piper = ["numpy", "opencv-python", "piper_sdk"]
 
 [tool.setuptools]
-packages = ["api2action_agent"]
+packages = [
+    "api2action_agent",
+    "api2action_agent.envs",
+    "api2action_agent.envs.libero_task",
+]
 
 [tool.setuptools.package-data]
-api2action_agent = ["console.html", "dashboard.html"]
+api2action_agent = [
+    "console.html",
+    "dashboard.html",
+    "playbooks/*.md",
+    "envs/mujoco_assets/*.xml",
+    "envs/mujoco_assets/piper/*",
+]

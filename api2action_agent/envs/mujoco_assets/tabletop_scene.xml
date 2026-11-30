@@ -1,0 +1,106 @@
+<mujoco model="api2action_tabletop">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.002" integrator="implicitfast" gravity="0 0 -9.81" cone="elliptic" impratio="10"/>
+
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.55 0.55 0.55" specular="0.15 0.15 0.15"/>
+    <quality shadowsize="2048"/>
+  </visual>
+
+  <asset>
+    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.86 0.86 0.84" rgb2="0.80 0.80 0.78" width="256" height="256"/>
+    <material name="table_mat" texture="grid_tex" texrepeat="6 6" texuniform="true" reflectance="0.05"/>
+    <material name="arm_mat" rgba="0.22 0.24 0.28 1" specular="0.3" shininess="0.4"/>
+    <material name="finger_mat" rgba="0.32 0.35 0.40 1" specular="0.2" shininess="0.3"/>
+    <material name="pad_mat" rgba="0.12 0.12 0.14 1" specular="0.05"/>
+    <material name="red_mat" rgba="0.88 0.18 0.16 1" specular="0.2" shininess="0.3"/>
+    <material name="blue_mat" rgba="0.16 0.44 0.88 1" specular="0.2" shininess="0.3"/>
+    <material name="zone_mat" rgba="0.18 0.72 0.30 0.88" specular="0.05"/>
+    <material name="border_mat" rgba="0.35 0.35 0.35 0.7"/>
+  </asset>
+
+  <worldbody>
+    <light pos="0.25 0.0 1.2" dir="0 0 -1" directional="false" diffuse="0.7 0.7 0.7" specular="0.2 0.2 0.2"/>
+    <light pos="-0.2 0.3 0.9" dir="0.4 -0.3 -0.8" directional="false" diffuse="0.35 0.35 0.35"/>
+
+    <!-- Third-person camera: behind base looking forward-down. Image up = +X (forward), image left = +Y (left). -->
+    <camera name="third_person" pos="-0.16 0.0 0.42" xyaxes="0 -1 0 0.7071 0 0.7071" fovy="55"/>
+
+    <!-- Tabletop surface at z = 0 -->
+    <geom name="table" type="box" pos="0.25 0.0 -0.02" size="0.40 0.45 0.02" material="table_mat" condim="4" friction="0.9 0.01 0.002"/>
+
+    <!-- Visual workspace boundary markers: X in [0.05, 0.45], Y in [-0.25, 0.25] -->
+    <geom name="ws_front" type="box" pos="0.45 0.0 0.0005" size="0.002 0.25 0.0005" material="border_mat" contype="0" conaffinity="0"/>
+    <geom name="ws_back" type="box" pos="0.05 0.0 0.0005" size="0.002 0.25 0.0005" material="border_mat" contype="0" conaffinity="0"/>
+    <geom name="ws_left" type="box" pos="0.25 0.25 0.0005" size="0.20 0.002 0.0005" material="border_mat" contype="0" conaffinity="0"/>
+    <geom name="ws_right" type="box" pos="0.25 -0.25 0.0005" size="0.20 0.002 0.0005" material="border_mat" contype="0" conaffinity="0"/>
+
+    <!-- Green target placement zone on right side (X=250mm, Y=-130mm) -->
+    <body name="target_zone" pos="0.25 -0.13 0.0006">
+      <geom name="target_zone_geom" type="box" size="0.065 0.065 0.0006" material="zone_mat" contype="0" conaffinity="0"/>
+    </body>
+
+    <!-- Graspable object 1: Red cube (40x40x40 mm) on left side -->
+    <body name="red_block" pos="0.25 0.11 0.0205">
+      <freejoint name="red_block_free"/>
+      <geom name="red_block_geom" type="box" size="0.020 0.020 0.020" mass="0.08" material="red_mat"
+            condim="4" friction="1.2 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+    </body>
+
+    <!-- Graspable object 2: Blue cylinder (dia 36mm, height 44mm) -->
+    <body name="blue_cylinder" pos="0.33 0.02 0.0225">
+      <freejoint name="blue_cylinder_free"/>
+      <geom name="blue_cylinder_geom" type="cylinder" size="0.018 0.022" mass="0.07" material="blue_mat"
+            condim="4" friction="1.2 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+    </body>
+
+    <!-- 4-DoF Cartesian gantry end-effector + symmetric parallel gripper.
+         Origin of gripper_base is the TCP (between fingertips). -->
+    <body gravcomp="1" name="gripper_base" pos="0 0 0">
+      <joint name="ee_x" type="slide" axis="1 0 0" range="0.05 0.45" damping="8"/>
+      <joint name="ee_y" type="slide" axis="0 1 0" range="-0.25 0.25" damping="8"/>
+      <joint name="ee_z" type="slide" axis="0 0 1" range="0.02 0.35" damping="8"/>
+      <joint name="ee_yaw" type="hinge" axis="0 0 1" range="-3.14159 3.14159" damping="1.5"/>
+
+      <inertial pos="0 0 0.09" mass="0.8" diaginertia="0.003 0.003 0.003"/>
+      <site name="tcp" pos="0 0 0" size="0.004" rgba="1 1 0 0.0"/>
+
+      <!-- Wrist camera mounted behind/above palm looking between fingers: image up = +X, image left = +Y -->
+      <camera name="wrist" pos="-0.055 0.0 0.080" xyaxes="0 -1 0 0.853 0 0.521" fovy="62"/>
+
+      <!-- Palm & wrist housing -->
+      <geom name="palm" type="box" pos="0 0 0.085" size="0.020 0.056 0.014" material="arm_mat" contype="1" conaffinity="1"/>
+      <geom name="wrist_mount" type="cylinder" pos="0 0 0.125" size="0.016 0.026" material="arm_mat" contype="0" conaffinity="0"/>
+
+      <!-- Left finger (+Y side): inner face at +qpos[finger_left] -->
+      <body gravcomp="1" name="left_finger" pos="0 0.006 0">
+        <joint name="finger_left" type="slide" axis="0 1 0" range="0 0.04" damping="4"/>
+        <inertial pos="0 0 0.03" mass="0.06" diaginertia="0.0001 0.0001 0.0001"/>
+        <geom name="left_finger_body" type="box" pos="0 0.001 0.030" size="0.013 0.005 0.043" material="finger_mat"
+              condim="4" friction="1.4 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+        <geom name="left_finger_pad" type="box" pos="0 -0.0045 0.006" size="0.012 0.0015 0.020" material="pad_mat"
+              condim="4" friction="1.8 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+      </body>
+
+      <!-- Right finger (-Y side): inner face at -qpos[finger_right] -->
+      <body gravcomp="1" name="right_finger" pos="0 -0.006 0">
+        <joint name="finger_right" type="slide" axis="0 -1 0" range="0 0.04" damping="4"/>
+        <inertial pos="0 0 0.03" mass="0.06" diaginertia="0.0001 0.0001 0.0001"/>
+        <geom name="right_finger_body" type="box" pos="0 -0.001 0.030" size="0.013 0.005 0.043" material="finger_mat"
+              condim="4" friction="1.4 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+        <geom name="right_finger_pad" type="box" pos="0 0.0045 0.006" size="0.012 0.0015 0.020" material="pad_mat"
+              condim="4" friction="1.8 0.01 0.002" solimp="0.95 0.99 0.001" solref="0.008 1"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="act_x" joint="ee_x" kp="450" kv="50" forcerange="-90 90" ctrlrange="0.05 0.45"/>
+    <position name="act_y" joint="ee_y" kp="450" kv="50" forcerange="-90 90" ctrlrange="-0.25 0.25"/>
+    <position name="act_z" joint="ee_z" kp="500" kv="55" forcerange="-100 100" ctrlrange="0.02 0.35"/>
+    <position name="act_yaw" joint="ee_yaw" kp="45" kv="10" forcerange="-15 15" ctrlrange="-3.14159 3.14159"/>
+    <position name="act_finger_left" joint="finger_left" kp="300" kv="25" forcerange="-25 25" ctrlrange="0 0.04"/>
+    <position name="act_finger_right" joint="finger_right" kp="300" kv="25" forcerange="-25 25" ctrlrange="0 0.04"/>
+  </actuator>
+</mujoco>

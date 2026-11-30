@@ -1,22 +1,22 @@
-"""Browser console for a deployment-supplied environment factory."""
+"""Browser console for built-in or deployment-supplied environment factories."""
+import argparse
 import atexit
 import base64
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import asdict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html import escape
-from urllib.parse import urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
 import json
 import os
 from pathlib import Path
-import argparse
-from contextlib import ExitStack
-from importlib import import_module
 from threading import Event, Lock
-from .prompt import build_system_prompt
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from . import profiles as web_profiles
+from .prompt import build_system_prompt
 from .providers import Model
 from .session import Session, exposed_tools
 
@@ -180,10 +180,9 @@ def perform(path, body):
                 saved = web_profiles.load().get(body["profile"])
                 if saved is None:
                     raise ValueError("配置已不存在")
-                # Only use a stored secret with its saved provider and endpoint.
                 body = saved
             model = ConsoleModel(body.get("provider", "openai"), body.get("model") or os.getenv("API2ACTION_MODEL"),
-                          api_key=body.get("key"), base_url=body.get("base"))
+                                 api_key=body.get("key"), base_url=body.get("base"))
             if session and (session.model.provider, session.model.model, session.model.url) != (model.provider, model.model, model.url):
                 session.log.close()
                 session = None
@@ -263,7 +262,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-
 def build_dashboard(endpoints):
     options = []
     seen = set()
@@ -278,11 +276,26 @@ def build_dashboard(endpoints):
     return template.replace("<!-- endpoints -->", "".join(options)).encode()
 
 
+def _builtin_console_factory(env_name: str):
+    from .runner import ENV_REGISTRY
+    base_factory = ENV_REGISTRY[env_name]
+
+    def _create():
+        env = base_factory()
+        if env_name == "piper":
+            env.enable_on_connect = True
+        return env
+
+    return _create
+
+
 def main():
     global dashboard
+    from .runner import ENV_REGISTRY
+
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--env", action="append", metavar="[NAME=]MODULE:FACTORY")
+    modes.add_argument("--env", action="append", metavar="[NAME=](ENV|MODULE:FACTORY)")
     modes.add_argument("--endpoint", action="append", metavar="NAME=HTTP_URL")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
@@ -290,13 +303,20 @@ def main():
     try:
         if args.endpoint:
             dashboard = build_dashboard(args.endpoint)
-        for entry in args.env or []:
+        entries = args.env or []
+        for entry in entries:
             label, sep, factory = entry.partition("=")
             if not sep:
-                label, factory = "environment", entry
+                factory = entry
+                label = factory if (factory in ENV_REGISTRY and len(entries) > 1) else "environment"
+            if factory in ENV_REGISTRY:
+                if not label or label in env_factories:
+                    raise ValueError("--env requires a unique [NAME=](ENV|MODULE:FACTORY)")
+                env_factories[label] = _builtin_console_factory(factory)
+                continue
             module, _, name = factory.partition(":")
             if not label or label in env_factories or not module or not name:
-                raise ValueError("--env requires a unique [NAME=]MODULE:FACTORY")
+                raise ValueError("--env requires a unique [NAME=](ENV|MODULE:FACTORY)")
             env_factories[label] = getattr(import_module(module), name)
     except (ValueError, ImportError, AttributeError) as exc:
         parser.error(str(exc))

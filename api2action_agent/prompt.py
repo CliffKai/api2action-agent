@@ -27,6 +27,8 @@ def load_playbooks(directory: Path) -> list[PlaybookSpec]:
         return []
     playbooks: list[PlaybookSpec] = []
     for path in sorted(directory.glob("*.md")):
+        if path.name.startswith("._"):
+            continue
         raw = path.read_text(encoding="utf8").strip()
         if not raw:
             continue
