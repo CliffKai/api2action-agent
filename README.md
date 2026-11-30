@@ -48,3 +48,16 @@ python3 -m api2action_agent.web_console --env examples.counter:Counter --host 0.
 ```
 
 Open `http://SERVER_ADDRESS:8765` on each device. Connect the environment, then choose a saved API profile or save one under 模型连接. Refresh an already-open page to see profiles added on another device. Browsers share one server-side environment, session and profile store. The SDK and CLI running under that server account use the same profiles. To deploy your own environment, replace `examples.counter:Counter` with an importable module and zero-argument factory implementing the environment contract.
+
+To switch between consoles already running on separate ports or machines, start one dashboard on a free port. Use addresses reachable from the operator's browser. For example, on TDH:
+
+```sh
+python3 -m api2action_agent.web_console --host 0.0.0.0 --port 8767 \
+  --endpoint 'MuJoCo PiPER=http://tdh:8765' \
+  --endpoint 'LIBERO Spatial PiPER=http://tdh:8766' \
+  --endpoint 'PiPER 真机=http://ubuntu-piper:8765'
+```
+
+Open port 8767, choose the environment, and use its connection controls. Substitute the actual hostnames or IP addresses and the hardware console port. Each service keeps its own connection and running task when you switch views. To stop an Agent, use that environment's stop button. The dashboard embeds the existing consoles, so its endpoints must permit framing and an HTTPS dashboard should use HTTPS endpoints.
+
+For factories accessible to one Python process, repeat `--env 'Display name=module:factory'`. Select a name and click **切换环境** to release the current connection and open the selected environment. All browsers using that process share the active connection.

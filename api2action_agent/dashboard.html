@@ -1,0 +1,17 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API2Action 环境控制台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;font:16px system-ui;background:#eef1ed;color:#182820}header{padding:12px 4vw;display:flex;align-items:center;gap:16px}select{font:inherit;padding:6px}iframe{border:0;width:100%;flex:1;background:white}
+</style>
+<header><label for="target">控制环境</label><select id="target"><!-- endpoints --></select><a id="open" target="_blank" rel="noopener">单独打开</a></header>
+<iframe id="console" title="环境控制台"></iframe>
+<script>
+const target=document.getElementById('target');
+function selectEnvironment(){
+  const frame=document.getElementById('console');
+  frame.title=target.selectedOptions[0].text+' 控制台';
+  frame.src=target.value;
+  document.getElementById('open').href=target.value;
+}
+target.onchange=selectEnvironment;
+selectEnvironment();
+</script></html>

@@ -4,6 +4,8 @@ import base64
 from collections import deque
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html import escape
+from urllib.parse import urlsplit
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,8 @@ from . import profiles as web_profiles
 from .providers import Model
 from .session import Session, exposed_tools
 
-env_factory = None
+env_factories = {}
+dashboard = None
 gate = Lock()
 lock = Lock()
 stop = Event()
@@ -121,12 +124,14 @@ def perform(path, body):
         return web_profiles.save(body)
     if path == "connect":
         target = body["target"]
-        if target != "environment":
+        if target not in env_factories:
             raise ValueError("未知环境")
+        if status["connection"] != body.get("connection"):
+            raise ValueError("连接已更改，请刷新页面")
         disconnect()
         with lock:
             events.clear()
-        remote = LocalEnvironment(env_factory)
+        remote = LocalEnvironment(env_factories[target])
         try:
             remote.observe()
             spec = remote.describe()
@@ -212,16 +217,22 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid():
             return self.send(403, {})
         if self.path == "/":
+            if dashboard is not None:
+                return self.send(200, dashboard, "text/html")
             return self.send(200, Path(__file__).with_name("console.html").read_bytes(), "text/html")
+        if dashboard is not None:
+            return self.send(404, {})
         if self.path == "/api/profiles":
             return self.send(200, web_profiles.public())
         if self.path == "/api/status":
             with lock:
-                result = dict(status, events=list(events))
+                result = dict(status, events=list(events), targets=list(env_factories))
             return self.send(200, result)
         self.send(404, {})
 
     def do_POST(self):
+        if dashboard is not None:
+            return self.send(404, {})
         if not self.valid() or self.headers.get_content_type() != "application/json":
             return self.send(403, {})
         try:
@@ -253,17 +264,42 @@ class Handler(BaseHTTPRequestHandler):
 
 
 
+def build_dashboard(endpoints):
+    options = []
+    seen = set()
+    for entry in endpoints:
+        label, _, url = entry.partition("=")
+        parsed = urlsplit(url)
+        if not label or label in seen or parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("--endpoint requires a unique NAME=HTTP_URL")
+        seen.add(label)
+        options.append(f'<option value="{escape(url, quote=True)}">{escape(label)}</option>')
+    template = Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+    return template.replace("<!-- endpoints -->", "".join(options)).encode()
+
+
 def main():
-    global env_factory
+    global dashboard
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--env", required=True, metavar="MODULE:FACTORY")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--env", action="append", metavar="[NAME=]MODULE:FACTORY")
+    modes.add_argument("--endpoint", action="append", metavar="NAME=HTTP_URL")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
     args = parser.parse_args()
-    module, _, name = args.env.partition(":")
-    if not module or not name:
-        parser.error("--env requires MODULE:FACTORY")
-    env_factory = getattr(import_module(module), name)
+    try:
+        if args.endpoint:
+            dashboard = build_dashboard(args.endpoint)
+        for entry in args.env or []:
+            label, sep, factory = entry.partition("=")
+            if not sep:
+                label, factory = "environment", entry
+            module, _, name = factory.partition(":")
+            if not label or label in env_factories or not module or not name:
+                raise ValueError("--env requires a unique [NAME=]MODULE:FACTORY")
+            env_factories[label] = getattr(import_module(module), name)
+    except (ValueError, ImportError, AttributeError) as exc:
+        parser.error(str(exc))
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         server.serve_forever()
 
