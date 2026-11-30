@@ -10,3 +10,6 @@ description = "Multimodal tool-calling agent for pluggable environments"
 
 [tool.setuptools]
 packages = ["api2action_agent"]
+
+[tool.setuptools.package-data]
+api2action_agent = ["console.html"]

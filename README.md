@@ -17,3 +17,34 @@ The example calls a read-only environment tool and prints `Counter reads 7.`. It
 Implement the environment methods in `api2action_agent.base.BaseEnv`. Describe tools with JSON schemas, return state and named JPEG views as observations, and return a ToolResult for each call. The caller manages the environment lifecycle and supplies an existing output directory and a writable text log to Session.
 
 A model adapter implements `respond(spec, history, images, *, system_prompt, tools)` and returns a Reply. Each tool call supplies an id, name, and args dictionary. Return text with an empty calls list to request completion. See examples/counter.py for a complete interaction.
+
+## Saved model APIs
+
+Install the package, then add one profile per endpoint. The command prompts for the key and prints a profile ID. List profiles to see their IDs and names.
+
+```sh
+python3 -m api2action_agent.profiles add lab --provider openai --model YOUR_MODEL --base https://YOUR_HOST/v1
+python3 -m api2action_agent.profiles list
+```
+
+Use a unique name or the printed ID when constructing a session:
+
+```python
+from api2action_agent import Session
+from api2action_agent.profiles import select
+
+session = Session(env, select("lab"), directory, log, max_steps=30)
+session.run(instruction)
+```
+
+Profiles are stored in ~/.config/api2action/profiles.json. A supplied key is saved locally in plaintext with owner-only file permissions. Leave it blank to read OPENAI_API_KEY, ANTHROPIC_API_KEY or GEMINI_API_KEY at runtime.
+
+## Browser console
+
+From the standalone repository root, start the included counter environment:
+
+```sh
+python3 -m api2action_agent.web_console --env examples.counter:Counter --host 0.0.0.0 --port 8765
+```
+
+Open `http://SERVER_ADDRESS:8765` on each device. Connect the environment, then choose a saved API profile or save one under 模型连接. Refresh an already-open page to see profiles added on another device. Browsers share one server-side environment, session and profile store. The SDK and CLI running under that server account use the same profiles. To deploy your own environment, replace `examples.counter:Counter` with an importable module and zero-argument factory implementing the environment contract.
