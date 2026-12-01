@@ -5,46 +5,30 @@ description: Control simulated (MuJoCo / LIBERO) or physical (AgileX PiPER) robo
 
 # API2Action Embodied Control Skill
 
-Use this skill whenever the user asks an AI coding/desktop agent (Claude Code, Codex, Gemini, Antigravity, Cursor) to inspect, debug, or control a simulated or physical robotic arm through `api2action_agent`.
+Use this skill whenever an AI coding or desktop agent needs to inspect, debug, or control a simulated or physical robotic arm through `api2action_agent`.
 
-## Architecture Principles
+## 1. Architecture & Golden Rules
 
-1. **Control-Plane / Compute-Plane Split**:
-   - Run the control loop on the **entrypoint machine** (which has cloud/agent access).
-   - Connect to the **target machine** (local Python environment OR remote offline GPU/robot machine via persistent SSH `web_worker`). Never invoke external model APIs on an offline remote target machine.
-2. **Always Go Through the Stateful `Controller` / MCP Server**:
-   - Prefer mounting `api2action_agent.mcp_server` so every action passes through `ActionGuard` (blind-action budget), `StallDetector`, `TaskState` denoising, `FinishGate` (fresh visual verification before completion), and `trajectory.jsonl` logging.
+1. **Control-Plane / Compute-Plane Separation**:
+   - Keep reasoning on the **entrypoint machine** (where the host agent runs).
+   - Connect to the **target machine** either locally (`mujoco-piper`, `mujoco`, `piper`) or over a persistent SSH pipe (`ssh://host/env?python=...&dir=...` or a saved alias from `python3 -m api2action_agent.targets list`).
+   - **Never** invoke external LLM/VLM APIs on an offline remote GPU/robot host, and **never** spawn one-off per-step SSH commands that re-initialize MuJoCo or SocketCAN on every step.
+2. **Always Route Actions Through `Controller` / `mcp_server`**:
+   - Use the MCP server (`python3 -m api2action_agent.mcp_server`) so every action automatically enforces `ActionGuard` (blind-action budget), `StallDetector`, `TaskState` denoising, `FinishGate` (fresh visual verification before completion), and `trajectory.jsonl` logging.
 
-## Recommended Setup: MCP Server (`stdio`)
+## 2. Connecting via MCP (`stdio`)
 
-Register the stdlib MCP server in your host agent configuration (`claude mcp add`, `.mcp.json`, Codex `config.toml`, or Gemini/Antigravity MCP settings):
+Register the stdlib MCP server in your host agent's MCP configuration (`api2action-mcp --target <SPEC>` or `python3 -m api2action_agent.mcp_server --target <SPEC>`). If `--target` is omitted at startup, call `select_target(target=...)` dynamically at runtime.
 
-```json
-{
-  "mcpServers": {
-    "api2action": {
-      "command": "python3",
-      "args": [
-        "-m",
-        "api2action_agent.mcp_server",
-        "--target",
-        "ssh://YOUR_GPU_HOST/mujoco-piper?python=~/miniconda3/envs/mujoco/bin/python&dir=~/API2Action"
-      ]
-    }
-  }
-}
-```
+## 3. Standard Closed-Loop Execution Workflow
 
-Or omit `--target` at launch and call `select_target(target=...)` dynamically at runtime (using a built-in env name like `mujoco-piper` / `piper`, a saved alias from `python3 -m api2action_agent.targets list`, or an `ssh://...` URI).
-
-## Standard Execution Loop for Host Agents
-
-1. **Connect & Ground**:
-   - Call `get_status` (or `select_target` if not yet connected), then call `start_task(instruction=...)` to initialize `[TaskState]` and inspect the initial camera views (`third_person`, `wrist`).
-   - If SOP playbooks are listed, call `read_playbook(name=...)` before attempting delicate grasps or recovery maneuvers.
-2. **Closed-Loop Visual Control**:
-   - Issue small, verifiable movements (`preset`, `move`, `rotate`, `grip`).
-   - Never chain more than 2 blind mutating actions without inspecting fresh camera views (`capture_views`); if `ActionGuard` reports `visual check required`, immediately call `capture_views` and inspect the returned images (inline MCP image blocks or local paths in `image_paths`).
-   - Follow any `[Harness Notice]` stall warnings or tool `hint` fields rather than repeating failed arguments.
-3. **Verified Completion**:
-   - After the final physical release/retract, call `capture_views` to confirm task success visually, then call `finish(status="success"|"blocked", summary=...)`.
+1. **Initialize & Observe**:
+   - Call `get_status` (or `select_target`), then call `start_task(instruction="<user goal>")` to record the goal, initialize `[TaskState]`, and obtain initial `third_person` and `wrist` camera views.
+   - Check available SOP playbooks in the server instructions; call `read_playbook(name=...)` before delicate grasps (`grasp_slender_object`), placements (`place_and_release`), or boundary recovery (`singularity_recovery`).
+   - On PiPER environments, if `[TaskState]` shows `at_home=true`, call `preset(name="center")` first before Cartesian `move` or `rotate`.
+2. **Act in Small, Visually Verified Steps**:
+   - Issue bounded movements (`move` synthesis ≤ 10 cm; `rotate` wrist step ≤ 25°) and semantic gripper actions (`grip(action="open"|"close"|"half_open")`).
+   - Inspect camera views (`capture_views`) at least every 2 mutating actions. If `ActionGuard` returns `skipped: true, reason: "visual check required"`, immediately call `capture_views` and examine the returned inline `image/jpeg` blocks (or local files listed in `image_paths`).
+   - Respect `stalled` / `grasped` gripper feedback and follow any `hint` or `[Harness Notice]` stall warning instead of repeating a failing command.
+3. **Verify Before Finishing**:
+   - After placing/releasing or completing the motion, call `capture_views` to confirm the final scene visually, then call `finish(status="success"|"blocked", summary="...")`. (`FinishGate` rejects `status="success"` if unverified blind actions remain.)
