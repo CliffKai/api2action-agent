@@ -4,13 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "api2action-agent"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.9"
-description = "Multimodal tool-calling embodied agent with built-in MuJoCo simulation and AgileX PiPER hardware environments"
+description = "Multimodal tool-calling embodied control system with Web, CLI, and MCP entrypoints across local and SSH-bridged robot/simulation targets"
 
 [project.optional-dependencies]
 sim = ["numpy", "pillow", "mujoco"]
 piper = ["numpy", "opencv-python", "piper_sdk"]
+
+[project.scripts]
+api2action = "api2action_agent.runner:main"
+api2action-web = "api2action_agent.web_console:main"
+api2action-mcp = "api2action_agent.mcp_server:main"
+api2action-worker = "api2action_agent.web_worker:main"
+api2action-targets = "api2action_agent.targets:main"
+api2action-profiles = "api2action_agent.profiles:main"
 
 [tool.setuptools]
 packages = [

@@ -1,4 +1,4 @@
-"""Browser console for built-in or deployment-supplied environment factories."""
+"""Browser console (Entrypoint A) supporting local environments, saved targets, and remote SSH workers."""
 import argparse
 import atexit
 import base64
@@ -7,7 +7,6 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,7 @@ from . import profiles as web_profiles
 from .prompt import build_system_prompt
 from .providers import Model
 from .session import Session, exposed_tools
+from .targets import open_target, parse_target_spec
 
 env_factories = {}
 dashboard = None
@@ -46,7 +46,9 @@ def show_views(views):
     update(views=[dict(name=v.name, jpeg=base64.b64encode(v.jpeg_bytes).decode("ascii")) for v in views])
 
 
-class LocalEnvironment:
+class ManagedEnvironment:
+    """Wraps any local or SSH-bridged `BaseEnv` for the browser console."""
+
     def __init__(self, factory):
         self.stack = ExitStack()
         env = factory()
@@ -84,6 +86,9 @@ class LocalEnvironment:
 
     def close(self):
         self.stack.close()
+
+
+LocalEnvironment = ManagedEnvironment
 
 
 class ConsoleModel(Model):
@@ -131,7 +136,7 @@ def perform(path, body):
         disconnect()
         with lock:
             events.clear()
-        remote = LocalEnvironment(env_factories[target])
+        remote = ManagedEnvironment(env_factories[target])
         try:
             remote.observe()
             spec = remote.describe()
@@ -276,48 +281,52 @@ def build_dashboard(endpoints):
     return template.replace("<!-- endpoints -->", "".join(options)).encode()
 
 
-def _builtin_console_factory(env_name: str):
-    from .runner import ENV_REGISTRY
-    base_factory = ENV_REGISTRY[env_name]
+def _target_console_factory(spec_str: str):
+    cfg = parse_target_spec(spec_str)
 
     def _create():
-        env = base_factory()
-        if env_name == "piper":
-            env.enable_on_connect = True
-        return env
+        return open_target(cfg, enable_piper_on_connect=True)
 
     return _create
 
 
-def main():
+def register_console_targets(entries: list[str]) -> dict[str, object]:
+    factories: dict[str, object] = {}
+    for entry in entries:
+        label, sep, spec_str = entry.partition("=")
+        if not sep:
+            spec_str = entry
+            parsed_cfg = parse_target_spec(spec_str)
+            label = parsed_cfg.label if len(entries) > 1 else "environment"
+        if not label or label in factories or not spec_str:
+            raise ValueError("--target/--env requires a unique [NAME=]TARGET_SPEC")
+        factories[label] = _target_console_factory(spec_str)
+    return factories
+
+
+def main(argv=None):
     global dashboard
-    from .runner import ENV_REGISTRY
+    env_factories.clear()
+    dashboard = None
 
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    modes.add_argument("--env", action="append", metavar="[NAME=](ENV|MODULE:FACTORY)")
+    modes.add_argument(
+        "--target",
+        "--env",
+        dest="targets",
+        action="append",
+        metavar="[NAME=](ENV|ALIAS|MODULE:FACTORY|ssh://HOST/ENV)",
+    )
     modes.add_argument("--endpoint", action="append", metavar="NAME=HTTP_URL")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         if args.endpoint:
             dashboard = build_dashboard(args.endpoint)
-        entries = args.env or []
-        for entry in entries:
-            label, sep, factory = entry.partition("=")
-            if not sep:
-                factory = entry
-                label = factory if (factory in ENV_REGISTRY and len(entries) > 1) else "environment"
-            if factory in ENV_REGISTRY:
-                if not label or label in env_factories:
-                    raise ValueError("--env requires a unique [NAME=](ENV|MODULE:FACTORY)")
-                env_factories[label] = _builtin_console_factory(factory)
-                continue
-            module, _, name = factory.partition(":")
-            if not label or label in env_factories or not module or not name:
-                raise ValueError("--env requires a unique [NAME=](ENV|MODULE:FACTORY)")
-            env_factories[label] = getattr(import_module(module), name)
+        else:
+            env_factories.update(register_console_targets(args.targets or []))
     except (ValueError, ImportError, AttributeError) as exc:
         parser.error(str(exc))
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:

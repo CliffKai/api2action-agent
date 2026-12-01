@@ -1,14 +1,13 @@
 """Persistent environment over an SSH/stdio JSON-RPC channel."""
 import base64
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict
 import hashlib
 import json
-import os
 from pathlib import Path
 import sys
 
-from .runner import ENV_REGISTRY
+from .targets import resolve_local_factory
 
 
 def encode(value):
@@ -29,18 +28,22 @@ def revision():
 
 
 def main():
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: python -u -m api2action_agent.web_worker <env_or_module:factory>")
     wire = sys.stdout
     name = sys.argv[1]
-    factory = ENV_REGISTRY["mujoco-piper" if name == "libero-spatial-piper" else name]
-    environment = factory()
-    if name == "libero-spatial-piper":
-        environment.scene_path = Path(
-            os.getenv("API2ACTION_LIBERO_SCENE", str(Path.home() / ".api2action-console/scenes/libero-spatial.xml"))
-        )
-    if name == "piper":
-        environment.enable_on_connect = True
-    with redirect_stdout(sys.stderr), environment as env:
+    factory = resolve_local_factory(name, enable_piper_on_connect=True)
+    with redirect_stdout(sys.stderr), ExitStack() as stack:
+        environment = factory()
+        if hasattr(environment, "__enter__"):
+            env = stack.enter_context(environment)
+        else:
+            if hasattr(environment, "close"):
+                stack.callback(environment.close)
+            env = environment
         for line in sys.stdin:
+            if not line.strip():
+                continue
             try:
                 request = json.loads(line)
                 op = request["op"]
