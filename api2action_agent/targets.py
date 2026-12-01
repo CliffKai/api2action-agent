@@ -308,9 +308,9 @@ class SshWorkerEnv(JsonRpcWorkerEnv):
     DEFAULT_SSH_OPTIONS: tuple[str, ...] = (
         "-T",
         "-oBatchMode=yes",
-        "-oConnectTimeout=6",
-        "-oServerAliveInterval=5",
-        "-oServerAliveCountMax=2",
+        "-oConnectTimeout=8",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=4",
     )
 
     def __init__(

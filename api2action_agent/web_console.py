@@ -10,7 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-from threading import Event, Lock
+import sys
+from threading import Event, Lock, Thread
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -19,6 +21,7 @@ from .prompt import build_system_prompt
 from .providers import Model
 from .session import Session, exposed_tools
 from .targets import open_target, parse_target_spec
+from .web_worker import revision
 
 env_factories = {}
 dashboard = None
@@ -27,9 +30,24 @@ lock = Lock()
 stop = Event()
 remote = None
 session = None
+active_model = None
+agent_thread = None
 RECORDS_DIR = Path("trajectories") / "web-console"
+MODULE_ROOT = str(Path(__file__).resolve().parent)
 events = deque(maxlen=60)
-status = dict(target=None, connection=None, tools=[], views=[], state={}, prompt="", playbooks=[], model_request=None, busy=False)
+status = dict(
+    target=None,
+    connection=None,
+    tools=[],
+    views=[],
+    state={},
+    prompt="",
+    playbooks=[],
+    model_request=None,
+    busy=False,
+    revision=revision()[:12],
+    module_dir=MODULE_ROOT,
+)
 
 
 def update(**fields):
@@ -57,6 +75,7 @@ class ManagedEnvironment:
         elif hasattr(env, "close"):
             self.stack.callback(env.close)
         self.env = env
+        self.revision = getattr(env, "revision", None)
 
     def describe(self):
         return self.env.describe()
@@ -113,17 +132,56 @@ class OperatorSession(Session):
         note(event, **fields)
 
 
+def _abort_active_run():
+    stop.set()
+    with lock:
+        model_ref = active_model
+    if model_ref is not None and hasattr(model_ref, "abort"):
+        model_ref.abort()
+
+
 def disconnect():
-    global remote, session
+    global remote, session, active_model
+    _abort_active_run()
     if remote:
         remote.close()
     if session:
-        session.log.close()
-    remote = session = None
+        try:
+            session.log.close()
+        except Exception:
+            pass
+    remote = session = active_model = None
     update(target=None, connection=None, tools=[], views=[], state={}, prompt="", playbooks=[], model_request=None)
 
 
 atexit.register(disconnect)
+
+
+def _start_agent_background(run_session, run_model, instruction):
+    global active_model, agent_thread
+    with lock:
+        active_model = run_model
+
+    def _worker():
+        global active_model
+        try:
+            run_session.run(instruction)
+        except Exception as exc:
+            err_text = str(exc)
+            try:
+                run_session.record("error", error=err_text, active=run_session.active)
+            except Exception:
+                note("error", error=err_text)
+        finally:
+            with lock:
+                if active_model is run_model:
+                    active_model = None
+            update(busy=False)
+            gate.release()
+
+    t = Thread(target=_worker, name="api2action-console-agent", daemon=True)
+    agent_thread = t
+    t.start()
 
 
 def perform(path, body):
@@ -184,23 +242,39 @@ def perform(path, body):
             max_steps = body.get("max_steps", 100)
             if type(max_steps) is not int or max_steps < 1:
                 raise ValueError("最大步数必须是正整数")
+            req_timeout = body.get("timeout")
+            req_effort = body.get("reasoning_effort")
             if body.get("profile"):
                 saved = web_profiles.load().get(body["profile"])
                 if saved is None:
                     raise ValueError("配置已不存在")
                 body = saved
-            model = ConsoleModel(body.get("provider", "openai"), body.get("model") or os.getenv("API2ACTION_MODEL"),
-                                 api_key=body.get("key"), base_url=body.get("base"))
+            model = ConsoleModel(
+                body.get("provider", "openai"),
+                body.get("model") or os.getenv("API2ACTION_MODEL"),
+                api_key=body.get("key"),
+                base_url=body.get("base"),
+                timeout=req_timeout,
+                reasoning_effort=req_effort,
+            )
             if session and (session.model.provider, session.model.model, session.model.url) != (model.provider, model.model, model.url):
                 session.log.close()
                 session = None
             if not session:
                 directory = RECORDS_DIR / uuid4().hex
                 directory.mkdir(mode=0o700, parents=True)
-                session = OperatorSession(remote, model, directory, (directory / "trajectory.jsonl").open("x", encoding="utf-8"), max_steps, max_thinking_turns=2)
+                session = OperatorSession(
+                    remote,
+                    model,
+                    directory,
+                    (directory / "trajectory.jsonl").open("x", encoding="utf-8"),
+                    max_steps,
+                    max_thinking_turns=2,
+                )
             session.max_steps = max_steps
             session.model = model
-            return {"completed": session.run(instruction)}
+            _start_agent_background(session, model, instruction)
+            return {"ok": True, "started": True}
         else:
             raise ValueError("未知接口")
     return {"ok": True}
@@ -242,6 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, {})
         if not self.valid() or self.headers.get_content_type() != "application/json":
             return self.send(403, {})
+        released_to_bg = False
         try:
             length = int(self.headers.get("Content-Length", 0))
             if not 0 < length < 100000:
@@ -250,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/stop":
                 if body.get("connection") != status["connection"]:
                     raise ValueError("连接已更改")
-                stop.set()
+                _abort_active_run()
                 return self.send(200, {"ok": True})
             if not gate.acquire(False):
                 return self.send(409, {"error": "环境正忙"})
@@ -258,9 +333,11 @@ class Handler(BaseHTTPRequestHandler):
                 stop.clear()
                 update(busy=True)
                 result = perform(self.path.removeprefix("/api/"), body)
+                released_to_bg = bool(isinstance(result, dict) and result.get("started"))
             finally:
-                update(busy=False)
-                gate.release()
+                if not released_to_bg:
+                    update(busy=False)
+                    gate.release()
         except Exception as exc:
             note("error", error=str(exc))
             return self.send(400, {"error": str(exc)})
@@ -307,6 +384,23 @@ def register_console_targets(entries: list[str]) -> dict[str, object]:
     return factories
 
 
+def _watch_local_sources(local_revision: str, restart_argv: list[str]) -> None:
+    while True:
+        time.sleep(2)
+        if not gate.acquire(False):
+            continue
+        try:
+            if revision() != local_revision:
+                target = status["target"] or ""
+                disconnect()
+                os.environ["API2ACTION_RECONNECT"] = target
+                os.execv(sys.executable, restart_argv)
+        except Exception as exc:
+            note("reload_error", error=str(exc))
+        finally:
+            gate.release()
+
+
 def main(argv=None):
     global dashboard
     env_factories.clear()
@@ -324,6 +418,7 @@ def main(argv=None):
     modes.add_argument("--endpoint", action="append", metavar="NAME=HTTP_URL")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8765, type=int)
+    parser.add_argument("--no-reload", action="store_true", help="Disable automatic source hot-reload when idle")
     args = parser.parse_args(argv)
     try:
         if args.endpoint:
@@ -332,6 +427,23 @@ def main(argv=None):
             env_factories.update(register_console_targets(args.targets or []))
     except (ValueError, ImportError, AttributeError) as exc:
         parser.error(str(exc))
+
+    reconnect_target = os.environ.pop("API2ACTION_RECONNECT", "")
+    if reconnect_target and reconnect_target in env_factories:
+        try:
+            perform("connect", {"target": reconnect_target, "connection": None})
+        except Exception as exc:
+            note("connection_error", error=str(exc))
+
+    print(
+        f"[API2Action Console] http://{args.host}:{args.port} | rev={revision()[:12]} | module={MODULE_ROOT}",
+        file=sys.stderr,
+        flush=True,
+    )
+    if argv is None and not args.no_reload:
+        restart_cmd = [sys.executable, "-m", "api2action_agent.web_console", *sys.argv[1:]]
+        Thread(target=_watch_local_sources, args=(revision(), restart_cmd), daemon=True).start()
+
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         server.serve_forever()
 

@@ -5,7 +5,9 @@ import base64
 from http.client import IncompleteRead, RemoteDisconnected
 import json
 import os
+import socket as _socket
 import ssl
+from threading import Lock
 import time
 from typing import Any, Callable, Iterator
 from urllib.error import HTTPError, URLError
@@ -16,8 +18,9 @@ from uuid import uuid4
 from api2action_agent.context import sanitize_state, sanitize_tool_status
 from api2action_agent.model import Reply
 
-DEFAULT_TIMEOUT_S = 180.0
-DEFAULT_MAX_ATTEMPTS = 4
+DEFAULT_TIMEOUT_S = 300.0
+DEFAULT_IDLE_CHUNK_TIMEOUT_S = 90.0
+DEFAULT_MAX_ATTEMPTS = 3
 RETRYABLE_HTTP_CODES = (408, 429, 500, 502, 503, 504, 529)
 
 
@@ -37,6 +40,25 @@ def _resolve_timeout(timeout: float | None) -> float:
     if val <= 0:
         raise ValueError("HTTP timeout must be positive")
     return val
+
+
+def _resolve_idle_timeout(idle_timeout: float | None, first_byte_timeout: float) -> float:
+    if idle_timeout is not None:
+        val = float(idle_timeout)
+    else:
+        env_val = os.getenv("API2ACTION_STREAM_IDLE_TIMEOUT", "").strip()
+        val = float(env_val) if env_val else min(first_byte_timeout, DEFAULT_IDLE_CHUNK_TIMEOUT_S)
+    if val <= 0:
+        raise ValueError("Stream idle timeout must be positive")
+    return val
+
+
+def _resolve_reasoning_effort(reasoning_effort: str | None) -> str | None:
+    raw = reasoning_effort if reasoning_effort is not None else os.getenv("API2ACTION_REASONING_EFFORT")
+    if raw is None:
+        return None
+    clean = str(raw).strip().lower()
+    return clean or None
 
 
 def dump(value):
@@ -86,11 +108,33 @@ def _append_state_header(provider, messages, state_header):
         messages.append(_user_message(provider, state_header, []))
 
 
-def payload(provider, model, spec, history, images, system_prompt=None, tools=None, *, state_header=None):
+def _sanitize_assistant_replay(provider: str, replay: Any) -> Any:
+    """Drop non-essential reasoning text on older assistant turns to prevent O(N^2) context bloat."""
+    if not isinstance(replay, dict):
+        return replay
+    if provider == "openai" and "reasoning_content" in replay:
+        return {k: v for k, v in replay.items() if k != "reasoning_content"}
+    return replay
+
+
+def payload(
+    provider,
+    model,
+    spec,
+    history,
+    images,
+    system_prompt=None,
+    tools=None,
+    *,
+    state_header=None,
+    reasoning_effort: str | None = None,
+):
     system = spec.system_prompt if system_prompt is None else system_prompt
     active_tools = spec.tools if tools is None else tools
     messages = []
-    for turn in history:
+    assistant_indices = [idx for idx, t in enumerate(history) if t.get("kind") == "assistant"]
+    last_assistant_idx = assistant_indices[-1] if assistant_indices else -1
+    for idx, turn in enumerate(history):
         kind = turn["kind"]
         if kind == "user":
             clean_state = sanitize_state(turn.get("state"))
@@ -101,7 +145,13 @@ def payload(provider, model, spec, history, images, system_prompt=None, tools=No
             parts = blocks(provider, turn.get("obs"), images)
             messages.append(_user_message(provider, turn["text"], parts))
         else:
-            messages.append(turn["reply"].replay)
+            raw_replay = turn["reply"].replay
+            replay_msg = (
+                _sanitize_assistant_replay(provider, raw_replay)
+                if idx != last_assistant_idx
+                else raw_replay
+            )
+            messages.append(replay_msg)
             results = turn["results"]
             if not results:
                 continue
@@ -131,6 +181,8 @@ def payload(provider, model, spec, history, images, system_prompt=None, tools=No
         if active_tools:
             body["tools"] = [{"type": "function", "function": dict(d, parameters=t.parameters)}
                              for d, t in zip(defs, active_tools)]
+        if reasoning_effort:
+            body["reasoning_effort"] = reasoning_effort
         return body
     if provider == "claude":
         body = dict(model=model, max_tokens=2048, system=system, messages=messages)
@@ -204,13 +256,64 @@ def parse(provider, body):
     return Reply(text, calls, msg, usage=_parse_usage(provider, body))
 
 
-def _read_bytes_chunked(response: Any, check_stop: Callable[[], None], *, prefix: bytes = b"") -> bytes:
+def _set_response_socket_timeout(response: Any, timeout_s: float) -> None:
+    """Lower underlying socket read timeout after first body bytes arrive."""
+    for attr_chain in (("fp", "raw", "_sock"), ("fp", "_sock"), ("_sock",)):
+        obj = response
+        for attr in attr_chain:
+            obj = getattr(obj, attr, None)
+            if obj is None:
+                break
+        if obj is not None and hasattr(obj, "settimeout"):
+            try:
+                obj.settimeout(timeout_s)
+                return
+            except OSError:
+                return
+
+
+def _force_close_response(response: Any) -> None:
+    """Close both the underlying SSL/TCP socket and HTTPResponse wrapper to unblock in-flight reads."""
+    for attr_chain in (("fp", "raw", "_sock"), ("fp", "_sock"), ("_sock",)):
+        sock = response
+        for attr in attr_chain:
+            sock = getattr(sock, attr, None)
+            if sock is None:
+                break
+        if sock is not None:
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _read_bytes_chunked(
+    response: Any,
+    check_stop: Callable[[], None],
+    on_first_chunk: Callable[[], None],
+    *,
+    prefix: bytes = b"",
+) -> bytes:
     chunks = [prefix] if prefix else []
+    saw_bytes = bool(prefix)
+    if saw_bytes:
+        on_first_chunk()
     while True:
         check_stop()
         buf = response.read(65536)
         if not buf:
             break
+        if not saw_bytes:
+            saw_bytes = True
+            on_first_chunk()
         chunks.append(buf if isinstance(buf, bytes) else str(buf).encode("utf-8"))
     check_stop()
     return b"".join(chunks)
@@ -221,7 +324,12 @@ def _is_sse_line(text_line: str) -> bool:
     return stripped.startswith(("data:", "event:", "id:", "retry:", ":"))
 
 
-def _iter_sse_lines(first_lines: list[bytes], response: Any, check_stop: Callable[[], None]) -> Iterator[tuple[str, str]]:
+def _iter_sse_lines(
+    first_lines: list[bytes],
+    response: Any,
+    check_stop: Callable[[], None],
+    on_substantive_event: Callable[[], None],
+) -> Iterator[tuple[str, str]]:
     event_name = "message"
     data_lines: list[str] = []
 
@@ -233,6 +341,7 @@ def _iter_sse_lines(first_lines: list[bytes], response: Any, check_stop: Callabl
                 out = (event_name, "\n".join(data_lines))
                 event_name = "message"
                 data_lines = []
+                on_substantive_event()
                 return out
             event_name = "message"
             return None
@@ -267,6 +376,7 @@ def _iter_sse_lines(first_lines: list[bytes], response: Any, check_stop: Callabl
             yield dispatched
 
     if data_lines:
+        on_substantive_event()
         yield (event_name, "\n".join(data_lines))
 
 
@@ -511,15 +621,25 @@ def _read_provider_response(
     response: Any,
     *,
     stream: bool,
+    idle_timeout: float,
     check_stop: Callable[[], None],
+    mark_progress: Callable[[], None],
 ) -> Reply:
+    switched_timeout = False
+
+    def on_substantive_progress() -> None:
+        nonlocal switched_timeout
+        mark_progress()
+        if not switched_timeout:
+            switched_timeout = True
+            _set_response_socket_timeout(response, idle_timeout)
+
     headers = getattr(response, "headers", None)
     ctype = (headers.get("Content-Type", "") if headers is not None and hasattr(headers, "get") else "").lower()
     if not stream or "application/json" in ctype:
-        raw_bytes = _read_bytes_chunked(response, check_stop)
+        raw_bytes = _read_bytes_chunked(response, check_stop, on_substantive_progress)
         return parse(provider, json.loads(raw_bytes.decode("utf-8")))
 
-    # Peek at the first non-empty line so mock responses or proxies returning plain JSON still parse cleanly.
     buffered_lines: list[bytes] = []
     if hasattr(response, "readline"):
         while True:
@@ -533,14 +653,19 @@ def _read_provider_response(
             if not decoded.strip():
                 continue
             if not _is_sse_line(decoded) and decoded.lstrip().startswith("{"):
-                raw_bytes = _read_bytes_chunked(response, check_stop, prefix=b"".join(buffered_lines))
+                raw_bytes = _read_bytes_chunked(
+                    response,
+                    check_stop,
+                    on_substantive_progress,
+                    prefix=b"".join(buffered_lines),
+                )
                 return parse(provider, json.loads(raw_bytes.decode("utf-8")))
             break
     else:
-        raw_bytes = _read_bytes_chunked(response, check_stop)
+        raw_bytes = _read_bytes_chunked(response, check_stop, on_substantive_progress)
         return parse(provider, json.loads(raw_bytes.decode("utf-8")))
 
-    sse_iter = _iter_sse_lines(buffered_lines, response, check_stop)
+    sse_iter = _iter_sse_lines(buffered_lines, response, check_stop, on_substantive_progress)
     if provider == "openai":
         assembled = _assemble_openai_sse(sse_iter)
     elif provider == "claude":
@@ -571,6 +696,10 @@ def _read_http_error_detail(exc: HTTPError) -> str:
     return " ".join(text.split())[:300]
 
 
+def _is_connect_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, URLError) and isinstance(getattr(exc, "reason", None), TimeoutError)
+
+
 class Model:
     def __init__(
         self,
@@ -580,15 +709,21 @@ class Model:
         api_key=None,
         base_url=None,
         timeout: float | None = None,
+        idle_timeout: float | None = None,
         stream: bool | None = None,
+        reasoning_effort: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ):
         self.provider, self.model = provider, model
         self.timeout = _resolve_timeout(timeout)
+        self.idle_timeout = _resolve_idle_timeout(idle_timeout, self.timeout)
         self.stream = _env_flag("API2ACTION_STREAM", default=True) if stream is None else bool(stream)
+        self.reasoning_effort = _resolve_reasoning_effort(reasoning_effort)
         self._should_stop = should_stop
         self.max_attempts = max(1, int(max_attempts))
+        self._active_lock = Lock()
+        self._active_response: Any = None
         var, base = {
             "openai": ("OPENAI", "https://api.openai.com/v1"),
             "claude": ("ANTHROPIC", "https://api.anthropic.com"),
@@ -620,6 +755,14 @@ class Model:
         """Override or pass `should_stop=` to abort in-flight streaming or retry sleeps."""
         return bool(self._should_stop and self._should_stop())
 
+    def abort(self) -> None:
+        """Immediately close any in-flight HTTP socket so a blocked `read()` wakes up at once."""
+        with self._active_lock:
+            resp = self._active_response
+            self._active_response = None
+        if resp is not None:
+            _force_close_response(resp)
+
     def _check_stop(self) -> None:
         if self.should_stop():
             raise ValueError("任务已停止")
@@ -633,25 +776,45 @@ class Model:
                 return
             time.sleep(min(0.1, remaining))
 
-    def _build_http_request(self, data: dict[str, Any], *, use_stream: bool, include_stream_options: bool) -> Request:
+    def _build_http_request(
+        self,
+        data: dict[str, Any],
+        *,
+        use_stream: bool,
+        include_stream_options: bool,
+        include_reasoning_effort: bool,
+    ) -> Request:
+        wire_data = data
+        if self.provider == "openai" and not include_reasoning_effort and "reasoning_effort" in data:
+            wire_data = {k: v for k, v in data.items() if k != "reasoning_effort"}
         if not use_stream:
-            return Request(self.url, data=dump(data).encode("utf-8"), headers=dict(self.headers), method="POST")
+            return Request(self.url, data=dump(wire_data).encode("utf-8"), headers=dict(self.headers), method="POST")
         if self.provider == "openai":
-            wire_body = dict(data, stream=True)
+            wire_body = dict(wire_data, stream=True)
             if include_stream_options:
                 wire_body["stream_options"] = {"include_usage": True}
         elif self.provider == "claude":
-            wire_body = dict(data, stream=True)
+            wire_body = dict(wire_data, stream=True)
         else:
-            wire_body = data
+            wire_body = wire_data
         headers = {**self.headers, "Accept": "text/event-stream"}
         return Request(self.stream_url, data=dump(wire_body).encode("utf-8"), headers=headers, method="POST")
 
     def respond(self, spec, history, images, *, system_prompt=None, tools=None, state_header=None):
-        data = payload(self.provider, self.model, spec, history, images,
-                       system_prompt=system_prompt, tools=tools, state_header=state_header)
+        data = payload(
+            self.provider,
+            self.model,
+            spec,
+            history,
+            images,
+            system_prompt=system_prompt,
+            tools=tools,
+            state_header=state_header,
+            reasoning_effort=self.reasoning_effort,
+        )
         self.on_request(data)
         include_stream_options = True
+        include_reasoning_effort = bool(self.reasoning_effort)
         attempt = 0
         while attempt < self.max_attempts:
             self._check_stop()
@@ -659,31 +822,62 @@ class Model:
                 data,
                 use_stream=self.stream,
                 include_stream_options=include_stream_options,
+                include_reasoning_effort=include_reasoning_effort,
             )
+            saw_body_progress = False
+
+            def mark_progress() -> None:
+                nonlocal saw_body_progress
+                saw_body_progress = True
+
             try:
                 with urlopen(req, timeout=self.timeout) as response:
-                    return _read_provider_response(
-                        self.provider,
-                        response,
-                        stream=self.stream,
-                        check_stop=self._check_stop,
-                    )
+                    with self._active_lock:
+                        self._active_response = response
+                    if self.should_stop():
+                        _force_close_response(response)
+                        raise ValueError("任务已停止")
+                    try:
+                        return _read_provider_response(
+                            self.provider,
+                            response,
+                            stream=self.stream,
+                            idle_timeout=self.idle_timeout,
+                            check_stop=self._check_stop,
+                            mark_progress=mark_progress,
+                        )
+                    finally:
+                        with self._active_lock:
+                            if self._active_response is response:
+                                self._active_response = None
+            except ValueError:
+                raise
             except HTTPError as exc:
                 detail = _read_http_error_detail(exc)
-                if (
-                    self.provider == "openai"
-                    and self.stream
-                    and include_stream_options
-                    and exc.code == 400
-                    and "stream_options" in detail
-                ):
-                    include_stream_options = False
-                    continue
+                if self.provider == "openai" and exc.code == 400:
+                    if self.stream and include_stream_options and "stream_options" in detail:
+                        include_stream_options = False
+                        continue
+                    if include_reasoning_effort and "reasoning_effort" in detail:
+                        include_reasoning_effort = False
+                        continue
                 if exc.code not in RETRYABLE_HTTP_CODES or attempt == self.max_attempts - 1:
                     suffix = f" ({detail})" if detail else ""
                     raise RuntimeError(f"{self.provider} API HTTP {exc.code}: {exc.reason}{suffix}") from exc
-            except (URLError, TimeoutError, RemoteDisconnected, IncompleteRead, ConnectionError, ssl.SSLError):
+            except TimeoutError as exc:
                 self._check_stop()
+                if not saw_body_progress:
+                    raise TimeoutError(
+                        f"Model API timed out after {self.timeout:g}s waiting for initial response "
+                        f"({self.provider}:{self.model}). Increase --timeout / API2ACTION_HTTP_TIMEOUT "
+                        "or lower API2ACTION_REASONING_EFFORT."
+                    ) from exc
+                if attempt == self.max_attempts - 1:
+                    raise
+            except (URLError, RemoteDisconnected, IncompleteRead, ConnectionError, ssl.SSLError, OSError) as exc:
+                self._check_stop()
+                if isinstance(exc, TimeoutError) and not _is_connect_timeout(exc) and not saw_body_progress:
+                    raise
                 if attempt == self.max_attempts - 1:
                     raise
             attempt += 1

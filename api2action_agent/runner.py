@@ -215,7 +215,13 @@ def handle_repl_command(
         prof_name = line.strip().split(None, 1)[1]
         cur_timeout = getattr(session.model, "timeout", None)
         cur_stream = getattr(session.model, "stream", None)
-        session.model = profiles.select(prof_name, timeout=cur_timeout, stream=cur_stream)
+        cur_effort = getattr(session.model, "reasoning_effort", None)
+        session.model = profiles.select(
+            prof_name,
+            timeout=cur_timeout,
+            stream=cur_stream,
+            reasoning_effort=cur_effort,
+        )
         print(f"Switched model to {session.model.provider}:{session.model.model}", flush=True)
         return "handled", None
 
@@ -251,7 +257,12 @@ def main(
         "--timeout",
         type=float,
         default=None,
-        help="HTTP socket timeout in seconds per model request/stream read (default: 180 or API2ACTION_HTTP_TIMEOUT)",
+        help="HTTP first-byte timeout in seconds per model request (default: 300 or API2ACTION_HTTP_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Optional OpenAI reasoning_effort (e.g. low|medium|high or API2ACTION_REASONING_EFFORT)",
     )
     parser.add_argument(
         "--no-stream",
@@ -281,9 +292,20 @@ def main(
             extra_targets=extra_targets,
         )
         model = (
-            profiles.select(args.profile, timeout=args.timeout, stream=stream_opt)
+            profiles.select(
+                args.profile,
+                timeout=args.timeout,
+                stream=stream_opt,
+                reasoning_effort=args.reasoning_effort,
+            )
             if args.profile
-            else Model(args.provider, args.model, timeout=args.timeout, stream=stream_opt)
+            else Model(
+                args.provider,
+                args.model,
+                timeout=args.timeout,
+                stream=stream_opt,
+                reasoning_effort=args.reasoning_effort,
+            )
         )
     except ValueError as exc:
         parser.error(str(exc))

@@ -36,7 +36,7 @@ def save(body):
     return {"id": ident}
 
 
-def select(name, *, timeout=None, stream=None):
+def select(name, *, timeout=None, stream=None, reasoning_effort=None):
     """Resolve a saved profile by ID or unique display name."""
     from .providers import Model
 
@@ -54,6 +54,7 @@ def select(name, *, timeout=None, stream=None):
         base_url=row["base"],
         timeout=timeout,
         stream=stream,
+        reasoning_effort=reasoning_effort,
     )
 
 

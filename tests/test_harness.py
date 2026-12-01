@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import ssl
 import tempfile
+from threading import Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -30,6 +32,7 @@ class _FakeHttpResponse(io.BytesIO):
     def __init__(self, body: bytes, content_type: str = "text/event-stream; charset=utf-8") -> None:
         super().__init__(body)
         self.headers = {"Content-Type": content_type}
+        self._sock = Mock()
 
     def __enter__(self) -> _FakeHttpResponse:
         return self
@@ -63,6 +66,26 @@ class HarnessCoreTest(unittest.TestCase):
             body = payload(provider, "m", self.spec, [], {}, system_prompt="CUSTOM_SYS")
             self.assertIn("CUSTOM_SYS", json.dumps(body))
 
+        # Verify older assistant turns strip reasoning_content immediately in payload() while keeping latest
+        hist = [
+            dict(kind="user", text="t", state={}, obs=None),
+            dict(
+                kind="assistant",
+                reply=Reply("", [{"id": "c1", "name": "move", "args": {}}], {"role": "assistant", "content": "", "reasoning_content": "huge old thought"}),
+                results=[{"id": "c1", "name": "move", "status": {"ok": True, "data": {}}, "obs": None}],
+            ),
+            dict(
+                kind="assistant",
+                reply=Reply("", [{"id": "c2", "name": "move", "args": {}}], {"role": "assistant", "content": "", "reasoning_content": "latest thought"}),
+                results=[{"id": "c2", "name": "move", "status": {"ok": True, "data": {}}, "obs": None}],
+            ),
+        ]
+        oa_body = payload("openai", "m", self.spec, hist, {}, reasoning_effort="medium")
+        self.assertEqual(oa_body["reasoning_effort"], "medium")
+        assistant_msgs = [m for m in oa_body["messages"] if m.get("role") == "assistant"]
+        self.assertNotIn("reasoning_content", assistant_msgs[0])
+        self.assertEqual(assistant_msgs[1]["reasoning_content"], "latest thought")
+
     def test_parse_usage_across_providers(self):
         r_openai = parse("openai", {
             "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
@@ -84,7 +107,6 @@ class HarnessCoreTest(unittest.TestCase):
         self.assertEqual(r_gemini.usage, {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60})
 
     def test_sse_streaming_openai_claude_and_gemini(self):
-        # 1. OpenAI SSE with keepalive comment, reasoning_content, chunked tool args, empty tool args, and usage
         openai_sse = (
             ": OPENROUTER PROCESSING\n\n"
             'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"check ","content":"Moving "}}]}\n\n'
@@ -96,14 +118,17 @@ class HarnessCoreTest(unittest.TestCase):
         ).encode("utf-8")
 
         model_oa = Model("openai", "gpt-test", api_key="k", base_url="https://example.com/v1")
-        self.assertEqual(model_oa.timeout, 180.0)
+        self.assertEqual(model_oa.timeout, 300.0)
+        self.assertEqual(model_oa.idle_timeout, 90.0)
         self.assertTrue(model_oa.stream)
-        with patch("api2action_agent.providers.urlopen", return_value=_FakeHttpResponse(openai_sse)) as m_open:
+        fake_resp = _FakeHttpResponse(openai_sse)
+        with patch("api2action_agent.providers.urlopen", return_value=fake_resp) as m_open:
             rep = model_oa.respond(self.spec, [], {})
             sent_req = m_open.call_args[0][0]
             sent_json = json.loads(sent_req.data.decode("utf-8"))
             self.assertTrue(sent_json["stream"])
             self.assertEqual(sent_json["stream_options"], {"include_usage": True})
+        fake_resp._sock.settimeout.assert_called_once_with(90.0)
         self.assertEqual(rep.text, "Moving down.")
         self.assertEqual(rep.replay["reasoning_content"], "check rim.")
         self.assertEqual(
@@ -115,7 +140,6 @@ class HarnessCoreTest(unittest.TestCase):
         )
         self.assertEqual(rep.usage, {"input_tokens": 8000, "output_tokens": 120, "total_tokens": 9500})
 
-        # 2. Claude SSE with thinking + signature + text + chunked input_json_delta
         claude_sse = (
             "event: message_start\n"
             'data: {"type":"message_start","message":{"usage":{"input_tokens":400,"output_tokens":1}}}\n\n'
@@ -152,7 +176,6 @@ class HarnessCoreTest(unittest.TestCase):
         self.assertEqual(rep_cl.replay["content"][0]["signature"], "sig_abc")
         self.assertEqual(rep_cl.usage, {"input_tokens": 400, "output_tokens": 55, "total_tokens": 455})
 
-        # 3. Gemini SSE preserving thoughtSignature and coalescing streamed text parts
         gemini_sse = (
             'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"think 1 ","thought":true}]}}]}\n\n'
             'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"think 2","thought":true,"thoughtSignature":"ts_1"}]}}]}\n\n'
@@ -170,8 +193,7 @@ class HarnessCoreTest(unittest.TestCase):
         self.assertEqual(rep_gm.replay["parts"][2]["thoughtSignature"], "ts_2")
         self.assertEqual(rep_gm.usage, {"input_tokens": 500, "output_tokens": 30, "total_tokens": 750})
 
-    def test_streaming_json_fallback_stop_abort_and_ssl_retry(self):
-        # Plain JSON response fallback when proxy ignores stream=True
+    def test_streaming_json_fallback_no_first_byte_retry_and_abort(self):
         plain_json = json.dumps({
             "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "fallback ok"}}],
         }).encode("utf-8")
@@ -195,6 +217,16 @@ class HarnessCoreTest(unittest.TestCase):
             self.assertTrue(second_body["stream"])
             self.assertNotIn("stream_options", second_body)
 
+        # First-byte read timeout fails fast WITHOUT resending 3 times!
+        class _FirstByteTimeoutStream(_FakeHttpResponse):
+            def readline(self, size: int = -1) -> bytes:
+                raise TimeoutError("The read operation timed out")
+
+        with patch("api2action_agent.providers.urlopen", return_value=_FirstByteTimeoutStream(b"")) as m_to:
+            with self.assertRaisesRegex(TimeoutError, "waiting for initial response"):
+                model.respond(self.spec, [], {})
+            self.assertEqual(m_to.call_count, 1)
+
         # Transient SSL EOF error and truncated SSE stream retry cleanly
         truncated_sse = b'data: {"choices":[{"delta":{"content":"half"}}]}\n\n'
         with (
@@ -207,35 +239,46 @@ class HarnessCoreTest(unittest.TestCase):
             self.assertEqual(model.respond(self.spec, [], {}).text, "retried ok")
             self.assertEqual(m_ssl.call_count, 3)
 
-        # Mid-stream should_stop aborts immediately without retrying
-        reads = 0
+        # Model.abort() forcefully closes an in-flight blocked stream from another thread
+        stop_flag = False
 
-        def stop_after_first_chunk() -> bool:
-            return reads >= 2
+        class _BlockingStream(_FakeHttpResponse):
+            def __init__(self) -> None:
+                super().__init__(b"")
+                self.unblocked = False
 
-        class _SlowStream(_FakeHttpResponse):
+            def close(self) -> None:
+                self.unblocked = True
+                super().close()
+
             def readline(self, size: int = -1) -> bytes:
-                nonlocal reads
-                reads += 1
-                return super().readline(size)
+                deadline = time.monotonic() + 5.0
+                while not self.unblocked and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                raise OSError("Socket closed")
 
-        multi_chunk = (
-            ": keep-alive\n\n"
-            'data: {"choices":[{"delta":{"content":"step 1"}}]}\n\n'
-            'data: {"choices":[{"delta":{"content":"step 2"},"finish_reason":"stop"}]}\n\n'
-            "data: [DONE]\n\n"
-        ).encode("utf-8")
-        stop_model = Model("openai", "gpt-test", api_key="k", should_stop=stop_after_first_chunk)
-        with patch("api2action_agent.providers.urlopen", return_value=_SlowStream(multi_chunk)) as m_stop:
+        blocking_resp = _BlockingStream()
+        abort_model = Model("openai", "gpt-test", api_key="k", should_stop=lambda: stop_flag)
+
+        def trigger_abort() -> None:
+            nonlocal stop_flag
+            time.sleep(0.08)
+            stop_flag = True
+            abort_model.abort()
+
+        t = Thread(target=trigger_abort, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        with patch("api2action_agent.providers.urlopen", return_value=blocking_resp):
             with self.assertRaisesRegex(ValueError, "任务已停止"):
-                stop_model.respond(self.spec, [], {})
-            self.assertEqual(m_stop.call_count, 1)
+                abort_model.respond(self.spec, [], {})
+        self.assertLess(time.monotonic() - t0, 1.0)
 
-        # Environment variable override for timeout and stream
-        with patch.dict(os.environ, {"API2ACTION_HTTP_TIMEOUT": "300", "API2ACTION_STREAM": "0"}):
+        with patch.dict(os.environ, {"API2ACTION_HTTP_TIMEOUT": "420", "API2ACTION_STREAM": "0", "API2ACTION_REASONING_EFFORT": "low"}):
             env_model = Model("openai", "gpt-test", api_key="k")
-            self.assertEqual(env_model.timeout, 300.0)
+            self.assertEqual(env_model.timeout, 420.0)
             self.assertFalse(env_model.stream)
+            self.assertEqual(env_model.reasoning_effort, "low")
 
     def test_blind_budget_truncates_batch_after_two_blind_moves(self):
         env = Mock()

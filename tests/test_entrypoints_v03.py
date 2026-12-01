@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from api2action_agent.base import CameraView, EnvSpec, Observation, PlaybookSpec, ToolResult, ToolSpec
 from api2action_agent.controller import Controller
@@ -23,6 +25,7 @@ from api2action_agent.targets import (
     remove_target_entry,
     save_target_entry,
 )
+import api2action_agent.web_console as wc
 from api2action_agent.web_console import register_console_targets
 
 
@@ -119,12 +122,10 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
         ctrl = Controller(env, Path(self.tmpdir.name) / "ctrl", log, max_steps=10, max_blind_actions=2)
         ctrl.start_instruction("Slide to x=2")
 
-        # Playbook read does not increment blind_actions
         pb_out = ctrl.execute_tool("read_playbook", {"name": "precision_slide"})
         self.assertTrue(pb_out["status"]["ok"])
         self.assertEqual(ctrl.guard.blind_actions, 0)
 
-        # Two blind mutating moves succeed; third is blocked by ActionGuard
         r1 = ctrl.execute_tool("nudge", {"dx": 1})
         r2 = ctrl.execute_tool("nudge", {"dx": 1})
         r3 = ctrl.execute_tool("nudge", {"dx": 1})
@@ -133,12 +134,10 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
         self.assertFalse(r3["status"]["ok"])
         self.assertEqual(r3["status"]["reason"], "visual check required")
 
-        # Calling finish('success') before capturing fresh views is rejected by FinishGate Level 1
         fin_blocked = ctrl.execute_tool("finish", {"status": "success", "summary": "Moved blindly"})
         self.assertFalse(fin_blocked["status"]["ok"])
         self.assertIn("capture_views", fin_blocked["status"]["hint"])
 
-        # Capturing fresh views clears blind budget and unlocks finish('success')
         cap = ctrl.execute_tool("capture_views", {})
         self.assertTrue(cap["status"]["ok"])
         self.assertEqual(cap["blind_actions"], 0)
@@ -164,7 +163,6 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
         self.assertIn("MUJOCO_GL=egl", cmd)
         self.assertIn("$HOME/miniconda3/envs/sim/bin/python -u -m api2action_agent.web_worker mujoco-piper", cmd)
 
-        # Hardware target should NOT inject MUJOCO_GL=egl
         hw_cmd = build_remote_worker_command("piper", remote_python="/venv/bin/python")
         self.assertNotIn("MUJOCO_GL", hw_cmd)
 
@@ -188,7 +186,6 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
 
     def test_jsonrpc_worker_pipe_end_to_end(self) -> None:
         pkg_root = Path(__file__).resolve().parents[1]
-        env_vars = dict(os.environ, PYTHONPATH=str(pkg_root))
         proc_cmd = [
             sys.executable,
             "-c",
@@ -208,7 +205,6 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
             self.assertTrue(res.ok)
             obs2 = remote_env.observe()
             self.assertEqual(obs2.views[0].jpeg_bytes, b"jpeg-x-3")
-        _ = env_vars
 
     def test_mcp_server_stdio_both_framings_and_guardrails(self) -> None:
         bridge = McpBridge(
@@ -242,7 +238,6 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
                 "method": "tools/call",
                 "params": {"name": "nudge", "arguments": {"dx": 1}},
             },
-            # Blind finish must be rejected by unified FinishGate!
             {
                 "jsonrpc": "2.0",
                 "id": 6,
@@ -263,7 +258,6 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
             },
         ]
 
-        # Mix newline JSON-RPC and Content-Length JSON-RPC to test auto-framing!
         in_buf = io.BytesIO()
         for idx, req in enumerate(requests):
             raw = json.dumps(req).encode("utf-8")
@@ -276,32 +270,24 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
 
         self.assertEqual(serve_stdio(bridge, stdin=in_buf, stdout=out_buf), 0)
         out_bytes = out_buf.getvalue()
-        # First reply uses Content-Length framing; remaining 7 replies (notification skipped) use line framing.
         self.assertTrue(out_bytes.startswith(b"Content-Length:"))
         _, _, after_hdr = out_bytes.partition(b"\r\n\r\n")
-        first_line_end = after_hdr.find(b"}\n")
-        # Parse first Content-Length message accurately:
         hdr_line = out_bytes.splitlines()[0].decode("ascii")
         first_len = int(hdr_line.split(":")[1].strip())
         first_msg = json.loads(after_hdr[:first_len].decode("utf-8"))
         rest_lines = [json.loads(line.decode("utf-8")) for line in after_hdr[first_len:].splitlines() if line.strip()]
         all_replies = {m["id"]: m["result"] for m in [first_msg, *rest_lines]}
-        _ = first_line_end
 
         self.assertEqual(set(all_replies), {1, 2, 3, 4, 5, 6, 7, 8})
         tool_names = {t["name"] for t in all_replies[3]["tools"]}
         self.assertTrue({"nudge", "capture_views", "read_playbook", "finish", "select_target"}.issubset(tool_names))
-
-        # ID 6 (blind finish) is rejected with isError=True
         self.assertTrue(all_replies[6]["isError"])
-        # ID 7 (capture_views) includes inline base64 image block
         img_blocks = [c for c in all_replies[7]["content"] if c["type"] == "image"]
         self.assertEqual(len(img_blocks), 1)
         self.assertEqual(base64.b64decode(img_blocks[0]["data"]), b"jpeg-x-1")
-        # ID 8 (verified finish) succeeds
         self.assertFalse(all_replies[8]["isError"])
 
-    def test_cli_repl_commands_and_web_console_target_registration(self) -> None:
+    def test_cli_repl_commands_and_web_console_async_abort_and_error_logging(self) -> None:
         from examples.counter import Counter, OfflineModel
 
         log = io.StringIO()
@@ -318,13 +304,77 @@ class UnifiedArchitectureV03Test(unittest.TestCase):
         act, _ = handle_repl_command("/exit", session, cfg)
         self.assertEqual(act, "exit")
 
-        # Single-shot runner_main with custom module:factory target
         factories = register_console_targets([
             f"Dummy={__name__}:create_dummy_env",
             "RemoteSim=ssh://gpu-host/mujoco-piper",
         ])
         self.assertEqual(list(factories), ["Dummy", "RemoteSim"])
         _ = runner_main
+
+        # Verify async /api/agent background run, instant _abort_active_run(), and trajectory.jsonl error logging
+        wc.disconnect()
+        wc.env_factories.clear()
+        wc.env_factories["Dummy"] = create_dummy_env
+        rec_dir = Path(self.tmpdir.name) / "web-records"
+        try:
+            with patch.object(wc, "RECORDS_DIR", rec_dir):
+                wc.perform("connect", {"target": "Dummy", "connection": None})
+                conn = wc.status["connection"]
+                self.assertTrue(conn)
+
+                class _SlowResp(io.BytesIO):
+                    def __init__(self) -> None:
+                        super().__init__(b"")
+                        self.closed_flag = False
+                        self.headers = {"Content-Type": "text/event-stream"}
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        self.close()
+
+                    def close(self) -> None:
+                        self.closed_flag = True
+                        super().close()
+
+                    def readline(self, size: int = -1) -> bytes:
+                        deadline = time.monotonic() + 5.0
+                        while not self.closed_flag and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        raise OSError("aborted")
+
+                with patch("api2action_agent.providers.urlopen", return_value=_SlowResp()):
+                    wc.gate.acquire()
+                    wc.stop.clear()
+                    wc.update(busy=True)
+                    out = wc.perform(
+                        "agent",
+                        {
+                            "connection": conn,
+                            "instruction": "Move slider",
+                            "provider": "openai",
+                            "model": "gpt-test",
+                            "key": "sk-test",
+                            "max_steps": 5,
+                        },
+                    )
+                    self.assertTrue(out.get("started"))
+                    time.sleep(0.08)
+                    self.assertTrue(wc.status["busy"])
+                    wc._abort_active_run()
+                    if wc.agent_thread is not None:
+                        wc.agent_thread.join(timeout=2.0)
+                    self.assertFalse(wc.status["busy"])
+
+                traj_files = list(rec_dir.glob("*/trajectory.jsonl"))
+                self.assertEqual(len(traj_files), 1)
+                logged = [json.loads(line) for line in traj_files[0].read_text().splitlines()]
+                self.assertEqual(logged[-1]["event"], "error")
+                self.assertIn("任务已停止", logged[-1]["error"])
+        finally:
+            wc.disconnect()
+            wc.env_factories.clear()
 
 
 if __name__ == "__main__":
