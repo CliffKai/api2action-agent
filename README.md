@@ -162,7 +162,7 @@ Interactive REPL slash commands:
 | `/profiles` / `/profile <name>` | List or hot-switch the active model profile |
 | `/exit` or `/quit` | Close target connection cleanly and exit |
 
-CLI flags: `--max-steps N` (default `30`), `--max-blind-actions N` (default `2`), `--verify` (enable independent Level-2 visual verifier), `--output DIR` (default `trajectories/`). Pressing `Ctrl-C` records `interrupted.active` before closing so operators can inspect hardware state before resuming.
+CLI flags: `--max-steps N` (default `30`), `--max-blind-actions N` (default `2`), `--verify` (enable independent Level-2 visual verifier), `--timeout SEC` (default `180` or `API2ACTION_HTTP_TIMEOUT`), `--no-stream` (disable default SSE streaming or set `API2ACTION_STREAM=0`), `--output DIR` (default `trajectories/`). Pressing `Ctrl-C` records `interrupted.active` before closing so operators can inspect hardware state before resuming.
 
 ## Custom Environments, Worker Protocol & Evaluation
 

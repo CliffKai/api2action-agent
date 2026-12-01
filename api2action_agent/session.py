@@ -192,12 +192,17 @@ class Session:
                 print(reply.text, flush=True)
                 return True
             consecutive_thinking = 0
-            outcome = self.controller.execute_batch(
-                reply.calls,
-                instruction=instruction,
-                model=self.model,
-                on_step=self.on_step,
-            )
+            try:
+                outcome = self.controller.execute_batch(
+                    reply.calls,
+                    instruction=instruction,
+                    model=self.model,
+                    on_step=self.on_step,
+                )
+            except BaseException:
+                if not results:
+                    self.history.pop()
+                raise
             results.extend(outcome.results)
             if outcome.finished_info is not None:
                 fin_status, summary = outcome.finished_info

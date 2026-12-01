@@ -36,7 +36,7 @@ def save(body):
     return {"id": ident}
 
 
-def select(name):
+def select(name, *, timeout=None, stream=None):
     """Resolve a saved profile by ID or unique display name."""
     from .providers import Model
 
@@ -47,7 +47,14 @@ def select(name):
         if len(matches) != 1:
             raise ValueError("Unknown profile" if not matches else "Ambiguous profile name, use its ID")
         row = matches[0]
-    return Model(row["provider"], row["model"], api_key=row["key"], base_url=row["base"])
+    return Model(
+        row["provider"],
+        row["model"],
+        api_key=row["key"],
+        base_url=row["base"],
+        timeout=timeout,
+        stream=stream,
+    )
 
 
 def main():

@@ -1,12 +1,16 @@
 """Unit tests for API2Action Agent core harness components."""
 from __future__ import annotations
 
+from http.client import RemoteDisconnected
 import io
 import json
+import os
 from pathlib import Path
+import ssl
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from api2action_agent.base import CameraView, EnvSpec, Observation, PlaybookSpec, ToolResult, ToolSpec
 from api2action_agent.context import TaskState, compact_history
@@ -14,12 +18,24 @@ from api2action_agent.eval_summary import aggregate, discover_logs
 from api2action_agent.guard import StallDetector
 from api2action_agent.piper_motion import MAX_MOVE_TILT_DEG, yaw_rotation_tilt_limit
 from api2action_agent.prompt import CORE_HARNESS_POLICY, build_system_prompt, load_playbooks
-from api2action_agent.providers import Reply, parse, payload
+from api2action_agent.providers import Model, Reply, parse, payload
 from api2action_agent.session import Session
 
 
 def _view(name: str = "wrist") -> list[CameraView]:
     return [CameraView(name, b"jpeg-bytes", 1.0)]
+
+
+class _FakeHttpResponse(io.BytesIO):
+    def __init__(self, body: bytes, content_type: str = "text/event-stream; charset=utf-8") -> None:
+        super().__init__(body)
+        self.headers = {"Content-Type": content_type}
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
 
 
 class HarnessCoreTest(unittest.TestCase):
@@ -66,6 +82,160 @@ class HarnessCoreTest(unittest.TestCase):
             "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10, "totalTokenCount": 60},
         })
         self.assertEqual(r_gemini.usage, {"input_tokens": 50, "output_tokens": 10, "total_tokens": 60})
+
+    def test_sse_streaming_openai_claude_and_gemini(self):
+        # 1. OpenAI SSE with keepalive comment, reasoning_content, chunked tool args, empty tool args, and usage
+        openai_sse = (
+            ": OPENROUTER PROCESSING\n\n"
+            'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"check ","content":"Moving "}}]}\n\n'
+            'data: {"choices":[{"delta":{"reasoning_content":"rim.","content":"down.","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"move","arguments":"{\\"up_cm\\":"}}]}}]}\n\n'
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":" -4}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"capture_views","arguments":""}}]}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+            'data: {"choices":[],"usage":{"prompt_tokens":8000,"completion_tokens":120,"total_tokens":9500}}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+
+        model_oa = Model("openai", "gpt-test", api_key="k", base_url="https://example.com/v1")
+        self.assertEqual(model_oa.timeout, 180.0)
+        self.assertTrue(model_oa.stream)
+        with patch("api2action_agent.providers.urlopen", return_value=_FakeHttpResponse(openai_sse)) as m_open:
+            rep = model_oa.respond(self.spec, [], {})
+            sent_req = m_open.call_args[0][0]
+            sent_json = json.loads(sent_req.data.decode("utf-8"))
+            self.assertTrue(sent_json["stream"])
+            self.assertEqual(sent_json["stream_options"], {"include_usage": True})
+        self.assertEqual(rep.text, "Moving down.")
+        self.assertEqual(rep.replay["reasoning_content"], "check rim.")
+        self.assertEqual(
+            rep.calls,
+            [
+                {"id": "call_1", "name": "move", "args": {"up_cm": -4}},
+                {"id": "call_2", "name": "capture_views", "args": {}},
+            ],
+        )
+        self.assertEqual(rep.usage, {"input_tokens": 8000, "output_tokens": 120, "total_tokens": 9500})
+
+        # 2. Claude SSE with thinking + signature + text + chunked input_json_delta
+        claude_sse = (
+            "event: message_start\n"
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":400,"output_tokens":1}}}\n\n'
+            "event: ping\n"
+            'data: {"type":"ping"}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan..."}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Grip now"}}\n\n'
+            "event: content_block_start\n"
+            'data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"grip","input":{}}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"action\\":"}}\n\n'
+            "event: content_block_delta\n"
+            'data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\\"close\\"}"}}\n\n'
+            "event: message_delta\n"
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":55}}\n\n'
+            "event: message_stop\n"
+            'data: {"type":"message_stop"}\n\n'
+        ).encode("utf-8")
+
+        model_cl = Model("claude", "claude-test", api_key="k", timeout=240)
+        self.assertEqual(model_cl.timeout, 240.0)
+        with patch("api2action_agent.providers.urlopen", return_value=_FakeHttpResponse(claude_sse)):
+            rep_cl = model_cl.respond(self.spec, [], {})
+        self.assertEqual(rep_cl.text, "Grip now")
+        self.assertEqual(rep_cl.calls, [{"id": "tu_1", "name": "grip", "args": {"action": "close"}}])
+        self.assertEqual(rep_cl.replay["content"][0]["signature"], "sig_abc")
+        self.assertEqual(rep_cl.usage, {"input_tokens": 400, "output_tokens": 55, "total_tokens": 455})
+
+        # 3. Gemini SSE preserving thoughtSignature and coalescing streamed text parts
+        gemini_sse = (
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"think 1 ","thought":true}]}}]}\n\n'
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"think 2","thought":true,"thoughtSignature":"ts_1"}]}}]}\n\n'
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Aligning "}]}}]}\n\n'
+            'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"gripper."},{"functionCall":{"id":"fc_1","name":"move","args":{"forward_cm":1}},"thoughtSignature":"ts_2"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"candidatesTokenCount":30,"totalTokenCount":750}}\n\n'
+        ).encode("utf-8")
+
+        model_gm = Model("gemini", "gemini-test", api_key="k")
+        with patch("api2action_agent.providers.urlopen", return_value=_FakeHttpResponse(gemini_sse)) as m_gm:
+            rep_gm = model_gm.respond(self.spec, [], {})
+            self.assertIn(":streamGenerateContent?alt=sse", m_gm.call_args[0][0].full_url)
+        self.assertEqual(rep_gm.text, "Aligning gripper.")
+        self.assertEqual(rep_gm.calls, [{"id": "fc_1", "wire_id": "fc_1", "name": "move", "args": {"forward_cm": 1}}])
+        self.assertEqual(rep_gm.replay["parts"][0], {"text": "think 1 think 2", "thought": True, "thoughtSignature": "ts_1"})
+        self.assertEqual(rep_gm.replay["parts"][2]["thoughtSignature"], "ts_2")
+        self.assertEqual(rep_gm.usage, {"input_tokens": 500, "output_tokens": 30, "total_tokens": 750})
+
+    def test_streaming_json_fallback_stop_abort_and_ssl_retry(self):
+        # Plain JSON response fallback when proxy ignores stream=True
+        plain_json = json.dumps({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "fallback ok"}}],
+        }).encode("utf-8")
+        model = Model("openai", "gpt-test", api_key="k")
+        with patch(
+            "api2action_agent.providers.urlopen",
+            return_value=_FakeHttpResponse(plain_json, content_type="application/json"),
+        ):
+            self.assertEqual(model.respond(self.spec, [], {}).text, "fallback ok")
+
+        # OpenAI 400 rejecting stream_options retries automatically without stream_options
+        err_fp = io.BytesIO(b'{"error":{"message":"Unknown parameter: stream_options"}}')
+        err_400 = HTTPError("https://example.com/v1/chat/completions", 400, "Bad Request", hdrs=None, fp=err_fp)
+        ok_sse = (
+            'data: {"choices":[{"delta":{"role":"assistant","content":"retried ok"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        with patch("api2action_agent.providers.urlopen", side_effect=[err_400, _FakeHttpResponse(ok_sse)]) as m_retry:
+            self.assertEqual(model.respond(self.spec, [], {}).text, "retried ok")
+            second_body = json.loads(m_retry.call_args_list[1][0][0].data.decode("utf-8"))
+            self.assertTrue(second_body["stream"])
+            self.assertNotIn("stream_options", second_body)
+
+        # Transient SSL EOF error and truncated SSE stream retry cleanly
+        truncated_sse = b'data: {"choices":[{"delta":{"content":"half"}}]}\n\n'
+        with (
+            patch(
+                "api2action_agent.providers.urlopen",
+                side_effect=[ssl.SSLError("EOF"), _FakeHttpResponse(truncated_sse), _FakeHttpResponse(ok_sse)],
+            ) as m_ssl,
+            patch("api2action_agent.providers.time.sleep"),
+        ):
+            self.assertEqual(model.respond(self.spec, [], {}).text, "retried ok")
+            self.assertEqual(m_ssl.call_count, 3)
+
+        # Mid-stream should_stop aborts immediately without retrying
+        reads = 0
+
+        def stop_after_first_chunk() -> bool:
+            return reads >= 2
+
+        class _SlowStream(_FakeHttpResponse):
+            def readline(self, size: int = -1) -> bytes:
+                nonlocal reads
+                reads += 1
+                return super().readline(size)
+
+        multi_chunk = (
+            ": keep-alive\n\n"
+            'data: {"choices":[{"delta":{"content":"step 1"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"step 2"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        ).encode("utf-8")
+        stop_model = Model("openai", "gpt-test", api_key="k", should_stop=stop_after_first_chunk)
+        with patch("api2action_agent.providers.urlopen", return_value=_SlowStream(multi_chunk)) as m_stop:
+            with self.assertRaisesRegex(ValueError, "任务已停止"):
+                stop_model.respond(self.spec, [], {})
+            self.assertEqual(m_stop.call_count, 1)
+
+        # Environment variable override for timeout and stream
+        with patch.dict(os.environ, {"API2ACTION_HTTP_TIMEOUT": "300", "API2ACTION_STREAM": "0"}):
+            env_model = Model("openai", "gpt-test", api_key="k")
+            self.assertEqual(env_model.timeout, 300.0)
+            self.assertFalse(env_model.stream)
 
     def test_blind_budget_truncates_batch_after_two_blind_moves(self):
         env = Mock()

@@ -213,7 +213,9 @@ def handle_repl_command(
             print(f"Active model: {session.model.provider}:{session.model.model}", flush=True)
             return "handled", None
         prof_name = line.strip().split(None, 1)[1]
-        session.model = profiles.select(prof_name)
+        cur_timeout = getattr(session.model, "timeout", None)
+        cur_stream = getattr(session.model, "stream", None)
+        session.model = profiles.select(prof_name, timeout=cur_timeout, stream=cur_stream)
         print(f"Switched model to {session.model.provider}:{session.model.model}", flush=True)
         return "handled", None
 
@@ -245,6 +247,17 @@ def main(
     )
     parser.add_argument("--profile", help="Saved API profile name or ID (overrides provider and model)")
     parser.add_argument("--model", default=os.getenv("API2ACTION_MODEL"))
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="HTTP socket timeout in seconds per model request/stream read (default: 180 or API2ACTION_HTTP_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--no-stream",
+        action="store_true",
+        help="Disable SSE streaming for model API requests (or set API2ACTION_STREAM=0)",
+    )
     parser.add_argument("--max-steps", type=int, default=30)
     parser.add_argument("--max-blind-actions", type=int, default=2)
     parser.add_argument(
@@ -258,6 +271,7 @@ def main(
         parser.error("--max-steps must be positive")
     if args.max_blind_actions < 1:
         parser.error("--max-blind-actions must be positive")
+    stream_opt = False if args.no_stream else None
     try:
         target_cfg = parse_target_spec(
             args.target,
@@ -266,7 +280,11 @@ def main(
             remote_dir=args.remote_dir or None,
             extra_targets=extra_targets,
         )
-        model = profiles.select(args.profile) if args.profile else Model(args.provider, args.model)
+        model = (
+            profiles.select(args.profile, timeout=args.timeout, stream=stream_opt)
+            if args.profile
+            else Model(args.provider, args.model, timeout=args.timeout, stream=stream_opt)
+        )
     except ValueError as exc:
         parser.error(str(exc))
 

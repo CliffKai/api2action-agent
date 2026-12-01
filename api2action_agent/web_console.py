@@ -95,6 +95,9 @@ class ConsoleModel(Model):
     def on_request(self, data):
         update(model_request=data)
 
+    def should_stop(self):
+        return stop.is_set()
+
 
 class OperatorSession(Session):
     def _call_model(self):
